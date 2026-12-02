@@ -6,46 +6,127 @@
 
 AdTherm is a code that performs Monte Carlo phase space integration (MC-PSI) to calculate adsorbate partition functions that include anharmonicity, as well as anharmonic thermophysical quantities of adsorbates.
 
+## Status
+
+This package currently provides the **geometry-generation** step of the
+AdTherm workflow: from the relaxed minima of an adsorbate and their Hessians,
+it generates the training geometries (and their rigid-body coordinates) to
+evaluate with DFT for the surrogate energy surface.
+
 ## How to Install
 
-Before installing AdTherm, please make sure you have installed:
-- PyTorch (if using MP-NN for the surrogate construction)
-- sobol-seq (can install with `pip install sobol_seq`)
+AdTherm needs Python 3.10 or newer and installs with pip, together with its
+dependencies (NumPy, SciPy and ASE). Nothing needs to be added to your
+`PATH`.
 
-Install the latest version of AdTherm by cloning the source code using Git. 
+Install directly from GitHub:
 
-- `git clone https://github.com/franklingoldsmith/adtherm.git`
+```bash
+pip install "git+https://github.com/kirkbadger18/adtherm.git@AdTherm_packaged"
+```
 
-Before using AdTherm, add the following directories to your path:
-- `export PATH=$PATH:/.../AdTherm/geometry_generation/`
-- `export PATH=$PATH:/.../AdTherm/integration/`
+or from a local clone:
 
-(replace `...` with your path to AdTherm)
+```bash
+git clone -b AdTherm_packaged https://github.com/kirkbadger18/adtherm.git
+cd adtherm
+pip install .
+```
 
-## Workflow
+The packaged version currently lives on the `AdTherm_packaged` branch; once
+it is merged into `main`, drop `@AdTherm_packaged` and `-b AdTherm_packaged`
+from the commands above.
 
-Once you know which adsorbate-surface system you want to calculate anharmonic thermodynamic properties for, follow these steps:
+For development, install the clone in editable mode with the test
+dependencies and run the tests:
 
-1. Perform a geometry optimization with your preferred electronic structure code. Identify the lowest energy binding site of the adsorbate and calculate the single-point energy there. 
-2. Obtain the Hessian matrix at the minimum. Since the internal bonds of molecular adsorbates are fixed during sampling and integration, the Hessian matrix that preserves the bond length needs to be obtained consistently. Use `option = 'hessian'` in the input file to obtain the required displacement structures, with the instructions in steps 4, 5, and 6. See examples in `examples/CH3OH_Cu111/training_geometries/atop_Hessian_set/` or `examples/CO_Pt111/training_geometries/fcc_Hessian_set/`. After calculating the corresponding DFT energies for the displacements and saving them in order in a trajectory, one can obtain the Hessian with the `Hessian_generation.py` script in the aforementioned example directories.
-3. Repeat for other binding site types in the unit cell that you would want to include as important low-energy regions. 
-4. Generate a file containing the adsorbate coordinates at the minima (one file for each minimum) and another containing the surface atom coordinates. These will be needed for the training data generation as well as to initialize the integration routine later. (See `Cu111.inp` and `H_ads.inp` in examples.)
-5. Create an input file for geometry generation using the `input.inp` template as done in the example `training_geometries` directories. Make sure the names of the surface and adsorbate are consistent with the name given to the respective coordinate input files. Make sure that a template for the geometries is at hand in the run directories, `blank_POSCAR` with the correct lattice parameters etc..
-6. Generate the training data by running `generate_coord.py` in the directory containing the input files. Run a single sobol run and a hessian training data generation for each minimum. Make sure to have separate directories for each training set.
-7. Perform DFT calculations using the generated geometries (POSCAR files) to generate training data.
-8. Use the training data to train a [Minima-Preserving Neural Network (MP-NN) surrogate](https://github.com/sandialabs/MPNN).
-9. (Optional) Obtain the frequencies of the adsorbate on the surrogate in the lowest energy binding site (this is required for a consistent comparison with the HO (Harmonic Oscillator) and FT (Free Translator) models, but not necessary for the PSI results). 
-10. Create an `input.inp` file for the integration as done in the example `integ` directories. Additionally, the geometry input files of the adsorbate and surface are to be present in the run directory (the same ones as for the geometry generation).
-11. Use the resulting surrogate model to perform the phase space integration to obtain the partition function as well as the enthalpy increment (dH/RT), entropy (S/R) and heat capacity (Cp/R). Please be aware that currently, a unique `integration.py` script needs to be present in the run directories to account for possible inconsistencies in which potential energy surface (PES) is used and how the ML surrogate is read. Perform the integration by running `jobscript.py` from within the run directory that contains the input files for that specific system. 
+```bash
+pip install -e ".[dev]"
+pytest
+```
 
-How to read the output:
+The example notebooks additionally use
+[MACE](https://github.com/ACEsuit/mace) as a stand-in for DFT, plus
+matplotlib and Jupyter:
 
-In `output.txt`, you get the `MC-PSI Q (without quantum correction and ZPE shift)` at each temperature value as defined by T_low, dT and T_high in `input.inp`. To get the quantum-corrected Q, please multiply the `MC-PSI Q by the Pitzer-Gwinn 3D quantum correction array (including ZPE shift)`. 
+```bash
+pip install mace-torch matplotlib jupyter
+```
 
-The `Harmonic Oscillator Q` refers to the quantum harmonic oscillator and is relative to the ZPE as it is (aforementioned PG correction neither to be applied to that nor `Free translator Q`).
+## How to Use
 
-The thermodynamic properties dH/RT, Cp/R and S/R correspond to the MC-PSI Q direct derivation and have been quantum corrected before printing.
+You provide:
 
+1. **The minima**: ASE `Atoms` objects of the adsorbate relaxed in each of
+   its binding sites, on the same slab, with their energies attached (for
+   example, as read back from your DFT output).
+2. **Their Hessians**: the 3N×3N Hessian of the N adsorbate atoms at each
+   minimum, for example from ASE's `Vibrations`.
+3. **The adsorbate indices**: which atoms of the slab are the adsorbate,
+   listed in the same order in every minimum.
+
+`AutoGenerator` then produces a complete training set in one call:
+
+```python
+from ase.io import read
+from ase.vibrations import Vibrations
+from adtherm.geometry_generation import AutoGenerator
+
+minima = [read("bridge/opt.traj"), read("top/opt.traj")]
+indices = [36, 37, 38, 39, 40, 41]
+
+hessians = []
+for i, minimum in enumerate(minima):
+    minimum.calc = calc  # your DFT calculator
+    vib = Vibrations(minimum, indices=indices, name=f"vib_{i}")
+    vib.run()
+    hessians.append(vib.get_vibrations().get_hessian_2d())
+
+generator = AutoGenerator(minima, hessians, indices)
+atoms, coords = generator.generate_samples()
+
+generator.write_atoms(atoms, "train_set.traj")   # geometries to run with DFT
+generator.write_coords(coords, "x_train.dat")    # their rigid coordinates
+```
+
+Each geometry is described by **rigid-body coordinates**: the adsorbate's
+center of mass `x, y, z` (Å) and its orientation relative to the first
+minimum as Euler angles `alpha, beta, gamma` (radians). Linear adsorbates
+(CO, CO2, ...) use only `beta, gamma`, and atoms only `x, y, z`. Row *i* of
+`coords` describes `atoms[i]`, and the two convert back and forth with
+`generator.to_rigid(atoms)` and `generator.to_atoms(coords)`.
+
+The training set combines two kinds of samples:
+
+| Samples | Default | Purpose |
+|---|---|---|
+| Sobol | `n_sobol=1400` | Even coverage of every position and orientation, built from the lowest-energy minimum. |
+| Gaussian | `n_per_temperature=8` per minimum at each of `n_temperatures=50` temperatures, log-spaced from `T_low=0.1` to `T_high=10000` K | Harmonic samples around each minimum, from tight (low T) to far-reaching (high T). |
+
+Each default is an argument of `AutoGenerator`. For full control, use
+`Generator` and its `generate_sobol_samples`, `generate_random_samples` and
+`generate_gaussian_samples` methods directly.
+
+A few things are worth knowing:
+
+- **Supercell size** is read from the slab's ASE metadata (set by builders
+  such as `ase.build.fcc111`). It is lost when reading DFT output files; in
+  that case pass it explicitly, e.g. `supercell=(3, 3)`.
+- **Soft or imaginary modes** are raised to `min_frequency=10` cm⁻¹ for the
+  Gaussian samples, with a warning.
+- **The sampled heights** run from 0.5 Å below the lowest minimum's center
+  of mass to 1 Å above the highest (`dz_limits`).
+- **Every geometry is filtered**: samples outside the height range or with an
+  adsorbate atom too close to the surface are redrawn.
+
+### Examples
+
+- [`examples/autogenerate_methanol.ipynb`](examples/autogenerate_methanol.ipynb):
+  the complete workflow above for methanol on Cu(111), from relaxation and
+  vibrational analysis to the saved training set.
+- [`examples/generate_geometries_methanol.ipynb`](examples/generate_geometries_methanol.ipynb):
+  the same system using `Generator` directly, with each sampler called
+  separately.
 
 ## How to Give Feedback
 
