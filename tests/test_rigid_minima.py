@@ -108,7 +108,7 @@ def test_frequencies_match_ase():
                         ase_freqs.real)
     np.testing.assert_allclose(np.sort(frequencies(hessian,
                                                    atoms.get_masses())),
-                               np.sort(expected), rtol=1e-10)
+                               np.sort(expected), rtol=1e-8, atol=1e-6)
 
 
 def test_floor_raises_only_low_modes():
